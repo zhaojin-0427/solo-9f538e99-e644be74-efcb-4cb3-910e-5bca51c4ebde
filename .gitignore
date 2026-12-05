@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 本地 SQLite 数据（容器内使用 /data 卷）
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 环境与编辑器
+.env
+.venv/
+venv/
+.idea/
+.vscode/

@@ -18,6 +18,12 @@ DEFAULT_WINDOWS: tuple[tuple[str, str], ...] = (
     ("W02", "第二服务窗口"),
 )
 
+#: 启动时预置的两个用人单位（演示用；单位编号全局唯一）
+DEFAULT_EMPLOYERS: tuple[tuple[str, str], ...] = (
+    ("E001", "示例用人单位·甲"),
+    ("E002", "示例用人单位·乙"),
+)
+
 #: 单个批次最多登记的条目数
 MAX_ITEMS_PER_BATCH = 500
 
@@ -36,6 +42,16 @@ BATCH_STATUS_LABELS = {
 WINDOW_STATUS_LABELS = {
     "active": "启用",
     "closed": "停办",
+}
+
+EMPLOYER_STATUS_LABELS = {
+    "active": "在用",
+    "disabled": "停用",
+}
+
+VERIFICATION_CODE_STATUS_LABELS = {
+    "active": "有效（可核验）",
+    "revoked": "已撤回",
 }
 
 

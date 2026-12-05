@@ -95,11 +95,58 @@ CREATE INDEX IF NOT EXISTS idx_ledger_paper ON ledger_events(paper_no);
 CREATE INDEX IF NOT EXISTS idx_ledger_student ON ledger_events(student_no);
 CREATE INDEX IF NOT EXISTS idx_ledger_type ON ledger_events(event_type);
 
--- 发号器（证书编号顺序号）
+-- 发号器（证书编号 / 回执号顺序号）
 CREATE TABLE IF NOT EXISTS seq (
     name       TEXT PRIMARY KEY,
     next_value INTEGER NOT NULL
 );
+
+-- 用人单位名册（教务维护；单位编号全局唯一，核验时须与开码指定单位一致）
+CREATE TABLE IF NOT EXISTS employers (
+    code       TEXT PRIMARY KEY,          -- 规范化后的单位编号（去空格+大写）
+    name       TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'active'
+               CHECK (status IN ('active', 'disabled')),
+    created_at TEXT NOT NULL
+);
+
+-- 核验码：教务经学员同意后，凭已签发纸号为指定单位开出；可撤回。
+-- cert_no / issued_date 在开码时快照，回执内容不依赖后续证书表变化。
+CREATE TABLE IF NOT EXISTS verification_codes (
+    id            TEXT PRIMARY KEY,
+    code          TEXT NOT NULL UNIQUE,     -- 核验码（单位持有）
+    paper_no      TEXT NOT NULL,            -- 依据的已签发纸号（规范化）
+    cert_no       TEXT NOT NULL,            -- 开码时快照的证书编号
+    issued_date   TEXT NOT NULL,            -- 开码时快照的证书签发日（UTC 日期）
+    employer_code TEXT NOT NULL REFERENCES employers(code),  -- 指定单位
+    student_no    TEXT NOT NULL,
+    consent_note  TEXT NOT NULL,            -- 学员同意凭据（开码前必须取得）
+    status        TEXT NOT NULL DEFAULT 'active'
+                  CHECK (status IN ('active', 'revoked')),
+    created_at    TEXT NOT NULL,
+    revoked_at    TEXT,
+    revoke_reason TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_vc_employer ON verification_codes(employer_code);
+CREATE INDEX IF NOT EXISTS idx_vc_paper ON verification_codes(paper_no);
+CREATE INDEX IF NOT EXISTS idx_vc_status ON verification_codes(status);
+
+-- 核验回执：每个核验码最多出具一份（code_id UNIQUE 硬约束 + 立即事务串行化）。
+-- 回执一旦入账永不删除：即使随后撤回核验码，原单位按原码+原单位编号+原请求号
+-- 重报，仍能取回这份回执（原回执号不变）。
+CREATE TABLE IF NOT EXISTS verification_receipts (
+    id            TEXT PRIMARY KEY,
+    receipt_no    TEXT NOT NULL UNIQUE,     -- 回执号 RCP-日期-序号
+    code_id       TEXT NOT NULL UNIQUE REFERENCES verification_codes(id),
+    employer_code TEXT NOT NULL,            -- 出具时的单位编号（须与码指定单位一致）
+    request_no    TEXT NOT NULL,            -- 单位自编请求号（原样保存，区分大小写）
+    cert_no       TEXT NOT NULL,            -- 证书编号（快照）
+    issued_date   TEXT NOT NULL,            -- 证书签发日（快照）
+    created_at    TEXT NOT NULL             -- 回执入账时间
+);
+
+CREATE INDEX IF NOT EXISTS idx_vr_employer ON verification_receipts(employer_code);
 """
 
 
@@ -135,7 +182,7 @@ def write_transaction() -> Iterator[sqlite3.Connection]:
 
 
 def init_db() -> None:
-    """建表、建索引并预置两个窗口（幂等，可在启动/重启时反复调用）。"""
+    """建表、建索引并预置窗口/用人单位（幂等，可在启动/重启时反复调用）。"""
     conn = connect()
     try:
         conn.executescript(SCHEMA_SQL)
@@ -145,8 +192,17 @@ def init_db() -> None:
                 "VALUES (?, ?, 'active', ?)",
                 (code, name, _now_iso()),
             )
+        for code, name in config.DEFAULT_EMPLOYERS:
+            conn.execute(
+                "INSERT OR IGNORE INTO employers(code, name, status, created_at) "
+                "VALUES (?, ?, 'active', ?)",
+                (code, name, _now_iso()),
+            )
         conn.execute(
             "INSERT OR IGNORE INTO seq(name, next_value) VALUES ('cert', 0)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO seq(name, next_value) VALUES ('receipt', 0)"
         )
     finally:
         conn.close()

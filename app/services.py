@@ -10,8 +10,14 @@ import sqlite3
 from typing import Any
 
 from . import config, db, serialize, timeutil
-from .errors import ConflictError, NotFoundError
-from .schemas import BatchCreate, WindowCreate
+from .errors import ConflictError, ForbiddenError, NotFoundError
+from .schemas import (
+    BatchCreate,
+    EmployerCreate,
+    VerificationCodeCreate,
+    VerificationReceiptSubmit,
+    WindowCreate,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -24,6 +30,16 @@ def norm_paper_no(raw: str) -> str:
 
 
 def norm_window_code(raw: str) -> str:
+    return raw.strip().upper()
+
+
+def norm_employer_code(raw: str) -> str:
+    """单位编号规范化：去首尾空白、统一大写（与窗口代码同规则）。"""
+    return raw.strip().upper()
+
+
+def norm_verification_code(raw: str) -> str:
+    """核验码规范化：去首尾空白、统一大写。"""
     return raw.strip().upper()
 
 
@@ -805,6 +821,491 @@ def list_ledger(
         conn.close()
 
 
+# ---------------------------------------------------------------------------
+# 用人单位名册（教务维护）
+# ---------------------------------------------------------------------------
+
+def list_employers() -> list[dict[str, Any]]:
+    conn = db.connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT e.*,
+                   (SELECT COUNT(*) FROM verification_codes vc
+                      WHERE vc.employer_code = e.code) AS code_count,
+                   (SELECT COUNT(*) FROM verification_receipts vr
+                      WHERE vr.employer_code = e.code) AS receipt_count
+            FROM employers e
+            ORDER BY e.created_at ASC, e.code ASC
+            """
+        ).fetchall()
+        return [
+            serialize.employer_view(
+                r, {"code_count": r["code_count"], "receipt_count": r["receipt_count"]}
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def create_employer(payload: EmployerCreate) -> dict[str, Any]:
+    code = norm_employer_code(payload.code)
+    name = payload.name.strip()
+    ts = timeutil.now_iso()
+    with db.write_transaction() as conn:
+        exists = conn.execute("SELECT 1 FROM employers WHERE code = ?", (code,)).fetchone()
+        if exists:
+            raise ConflictError(
+                "EMPLOYER_EXISTS",
+                f"单位编号 {code} 已存在",
+                [{"code": "EMPLOYER_EXISTS", "employer_code": code}],
+            )
+        conn.execute(
+            "INSERT INTO employers(code, name, status, created_at) VALUES (?, ?, 'active', ?)",
+            (code, name, ts),
+        )
+        _add_ledger(conn, "employer_created", payload={"code": code, "name": name})
+    return {"code": code, "name": name, "status": "active",
+            "status_label": config.EMPLOYER_STATUS_LABELS["active"], "created_at": ts,
+            "code_count": 0, "receipt_count": 0}
+
+
+# ---------------------------------------------------------------------------
+# 核验码：教务经学员同意后凭已签发纸号为指定单位开码；可撤回
+# ---------------------------------------------------------------------------
+
+def _verification_code_row(conn: sqlite3.Connection, code: str) -> sqlite3.Row | None:
+    return conn.execute(
+        """
+        SELECT vc.*, e.name AS employer_name
+        FROM verification_codes vc
+        JOIN employers e ON e.code = vc.employer_code
+        WHERE vc.code = ?
+        """,
+        (code,),
+    ).fetchone()
+
+
+def _receipt_row_for_code(conn: sqlite3.Connection, code_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM verification_receipts WHERE code_id = ?", (code_id,)
+    ).fetchone()
+
+
+def issue_verification_code(payload: VerificationCodeCreate) -> dict[str, Any]:
+    """教务开核验码：凭已签发纸号 + 指定单位 + 学员同意凭据。"""
+    paper = norm_paper_no(payload.paper_no)
+    employer = norm_employer_code(payload.employer_code)
+    consent = payload.consent_note.strip()
+    if not consent:
+        raise ConflictError(
+            "CONSENT_REQUIRED",
+            "开核验码前必须取得学员同意，consent_note 不能为空",
+            [{"code": "CONSENT_REQUIRED", "paper_no": paper}],
+        )
+
+    with db.write_transaction() as conn:
+        emp = conn.execute(
+            "SELECT * FROM employers WHERE code = ?", (employer,)
+        ).fetchone()
+        if emp is None:
+            raise NotFoundError(
+                "EMPLOYER_NOT_FOUND",
+                f"单位编号 {employer} 不在名册中；请先用 POST /employers 登记该单位",
+            )
+        if emp["status"] != "active":
+            raise ConflictError(
+                "EMPLOYER_DISABLED",
+                f"单位 {employer}（{emp['name']}）已停用，不能为其开核验码",
+                [{"code": "EMPLOYER_DISABLED", "employer_code": employer}],
+            )
+
+        cert = conn.execute(
+            "SELECT * FROM certificates WHERE paper_no = ?", (paper,)
+        ).fetchone()
+        if cert is None:
+            raise NotFoundError(
+                "PAPER_NOT_REGISTERED",
+                f"纸号 {paper} 尚未登记，不能开核验码",
+            )
+        if cert["status"] != "issued":
+            raise ConflictError(
+                "CERT_NOT_ISSUED",
+                f"纸号 {paper} 的证书状态为"
+                f"“{config.CERT_STATUS_LABELS[cert['status']]}”，"
+                f"只有已签发（有效）的证书才能开核验码",
+                [
+                    {
+                        "code": "CERT_NOT_ISSUED",
+                        "paper_no": paper,
+                        "certificate_status": cert["status"],
+                    }
+                ],
+            )
+
+        # 生成全局唯一核验码（持有写锁，查重后即可安全插入）
+        code_str = ""
+        for _ in range(5):
+            candidate = timeutil.new_verification_code()
+            dup = conn.execute(
+                "SELECT 1 FROM verification_codes WHERE code = ?", (candidate,)
+            ).fetchone()
+            if dup is None:
+                code_str = candidate
+                break
+        if not code_str:
+            raise ConflictError("CODE_GENERATION_FAILED", "核验码生成失败，请重试")
+
+        issued_date = str(cert["issued_at"])[:10]  # 证书签发日（UTC 日期）
+        code_id = timeutil.new_id()
+        ts = timeutil.now_iso()
+        conn.execute(
+            """
+            INSERT INTO verification_codes(
+                id, code, paper_no, cert_no, issued_date, employer_code,
+                student_no, consent_note, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+            """,
+            (
+                code_id,
+                code_str,
+                paper,
+                cert["cert_no"],
+                issued_date,
+                employer,
+                cert["student_no"],
+                consent,
+                ts,
+            ),
+        )
+        _add_ledger(
+            conn,
+            "verification_code_issued",
+            paper_no=paper,
+            student_no=cert["student_no"],
+            payload={
+                "code": code_str,
+                "employer_code": employer,
+                "employer_name": emp["name"],
+                "cert_no": cert["cert_no"],
+                "issued_date": issued_date,
+                "consent_note": consent,
+            },
+        )
+        row = _verification_code_row(conn, code_str)
+
+    return serialize.verification_code_view(row)
+
+
+def get_verification_code(code_raw: str) -> dict[str, Any]:
+    code = norm_verification_code(code_raw)
+    conn = db.connect()
+    try:
+        row = _verification_code_row(conn, code)
+        if row is None:
+            raise NotFoundError(
+                "VERIFICATION_CODE_NOT_FOUND", f"核验码 {code} 不存在"
+            )
+        receipt = _receipt_row_for_code(conn, row["id"])
+        return serialize.verification_code_view(row, receipt)
+    finally:
+        conn.close()
+
+
+def list_verification_codes(
+    employer_code: str | None = None,
+    status: str | None = None,
+    paper_no: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    where: list[str] = []
+    params: list[Any] = []
+    if employer_code:
+        where.append("vc.employer_code = ?")
+        params.append(norm_employer_code(employer_code))
+    if status:
+        if status not in config.VERIFICATION_CODE_STATUS_LABELS:
+            raise ConflictError("INVALID_STATUS", f"非法核验码状态 {status}")
+        where.append("vc.status = ?")
+        params.append(status)
+    if paper_no:
+        where.append("vc.paper_no = ?")
+        params.append(norm_paper_no(paper_no))
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    conn = db.connect()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM verification_codes vc {where_sql}", params
+        ).fetchone()["n"]
+        rows = conn.execute(
+            f"""
+            SELECT vc.*, e.name AS employer_name
+            FROM verification_codes vc
+            JOIN employers e ON e.code = vc.employer_code
+            {where_sql}
+            ORDER BY vc.created_at DESC, vc.rowid DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+        items = []
+        for r in rows:
+            receipt = _receipt_row_for_code(conn, r["id"])
+            items.append(serialize.verification_code_view(r, receipt))
+        return {"total": total, "limit": limit, "offset": offset, "items": items}
+    finally:
+        conn.close()
+
+
+def revoke_verification_code(code_raw: str, reason: str | None = None) -> dict[str, Any]:
+    """教务撤回核验码：撤回先入账（流水先于状态变更），同事务原子提交。
+
+    撤回只停止“新出具”：已入账的回执不删除，原单位按原码+原单位编号+
+    原请求号重报仍能取回原回执。
+    """
+    code = norm_verification_code(code_raw)
+    reason = (reason or "教务撤回核验码").strip() or "教务撤回核验码"
+
+    with db.write_transaction() as conn:
+        vc = _verification_code_row(conn, code)
+        if vc is None:
+            raise NotFoundError(
+                "VERIFICATION_CODE_NOT_FOUND", f"核验码 {code} 不存在"
+            )
+        receipt = _receipt_row_for_code(conn, vc["id"])
+
+        if vc["status"] == "revoked":
+            already = True
+        else:
+            already = False
+            ts = timeutil.now_iso()
+            # 撤回先入账：先写 verification_code_revoked 流水，再改状态；
+            # 同一事务提交后，任何后续核验请求都必然读到 revoked。
+            _add_ledger(
+                conn,
+                "verification_code_revoked",
+                paper_no=vc["paper_no"],
+                student_no=vc["student_no"],
+                payload={
+                    "code": code,
+                    "employer_code": vc["employer_code"],
+                    "reason": reason,
+                    "receipt_already_issued": receipt is not None,
+                    "receipt_no": receipt["receipt_no"] if receipt else None,
+                },
+            )
+            conn.execute(
+                "UPDATE verification_codes SET status = 'revoked', revoked_at = ?, "
+                "revoke_reason = ? WHERE id = ?",
+                (ts, reason, vc["id"]),
+            )
+
+    view = get_verification_code(code)
+    view["revoke_result"] = {
+        "already_revoked": already,
+        "reason": reason,
+        "receipt_already_issued": view["receipt"] is not None,
+        "receipt_no": view["receipt"]["receipt_no"] if view["receipt"] else None,
+        "message": (
+            "已撤回。该码此前已出具回执：原单位按原码+原单位编号+原请求号重报，"
+            "仍可取回原回执；新请求一律不再出具。"
+            if view["receipt"]
+            else "已撤回。该码尚未出具回执，此后任何核验请求都不会再出具。"
+        ),
+    }
+    return view
+
+
+# ---------------------------------------------------------------------------
+# 核验回执：单位提交 核验码+单位编号+自编请求号 → 出具/取回回执
+# ---------------------------------------------------------------------------
+
+def _next_receipt_no(conn: sqlite3.Connection) -> str:
+    conn.execute("UPDATE seq SET next_value = next_value + 1 WHERE name = 'receipt'")
+    value = conn.execute("SELECT next_value FROM seq WHERE name = 'receipt'").fetchone()[0]
+    return timeutil.new_receipt_no(int(value))
+
+
+def submit_verification(payload: VerificationReceiptSubmit) -> dict[str, Any]:
+    """单位核验入口（幂等）。
+
+    规则：
+    1. 码不存在 → 404；单位编号与开码指定单位不符 → 403（换单位取不到）。
+    2. 该码已出具回执：
+       - 原单（同单位+同请求号）重报 → 返回原回执（撤回前后都一样）；
+       - 换请求号 → 409（取不到已出具的回执）。
+    3. 该码未出具回执：已撤回 → 409 停止出具；否则出具新回执。
+       每码最多一份回执：``verification_receipts.code_id UNIQUE`` 硬约束 +
+       ``BEGIN IMMEDIATE`` 串行化，并发下也只有一笔能入账。
+    """
+    code = norm_verification_code(payload.code)
+    employer = norm_employer_code(payload.employer_code)
+    request_no = payload.request_no.strip()
+
+    with db.write_transaction() as conn:
+        vc = _verification_code_row(conn, code)
+        if vc is None:
+            raise NotFoundError(
+                "VERIFICATION_CODE_NOT_FOUND",
+                f"核验码 {code} 不存在；请核对码面或联系教务开码",
+            )
+        if vc["employer_code"] != employer:
+            # 换单位取不到（包括该码已出具的回执）
+            raise ForbiddenError(
+                "EMPLOYER_MISMATCH",
+                f"核验码 {code} 是指定开给其他单位的，单位 {employer} 不能使用",
+                [{"code": "EMPLOYER_MISMATCH", "employer_code": employer}],
+            )
+
+        receipt = _receipt_row_for_code(conn, vc["id"])
+        if receipt is not None:
+            if receipt["employer_code"] == employer and receipt["request_no"] == request_no:
+                # 原单重报/补领：无论码是否已撤回，都返回原回执、原回执号
+                result = "existing"
+                message = (
+                    "该请求此前已出具回执，本次按原码+原单位编号+原请求号重报，"
+                    "返回原回执（回执号不变）"
+                )
+            else:
+                # 换请求号取不到已出具的回执
+                raise ConflictError(
+                    "REQUEST_NO_MISMATCH",
+                    f"核验码 {code} 已出具过回执，但请求号不符；"
+                    f"请按原请求号重报取回原回执，或联系教务另开新码",
+                    [
+                        {
+                            "code": "REQUEST_NO_MISMATCH",
+                            "verification_code": code,
+                            "employer_code": employer,
+                        }
+                    ],
+                )
+        else:
+            if vc["status"] == "revoked":
+                # 撤回先入账：此后到达的核验请求一律不再出具
+                raise ConflictError(
+                    "CODE_REVOKED",
+                    f"核验码 {code} 已被教务撤回（{vc['revoke_reason'] or '未填原因'}），"
+                    f"且撤回前未出具过回执；如需核验请联系教务另开新码",
+                    [
+                        {
+                            "code": "CODE_REVOKED",
+                            "verification_code": code,
+                            "revoked_at": vc["revoked_at"],
+                        }
+                    ],
+                )
+
+            receipt_no = _next_receipt_no(conn)
+            ts = timeutil.now_iso()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO verification_receipts(
+                        id, receipt_no, code_id, employer_code, request_no,
+                        cert_no, issued_date, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        timeutil.new_id(),
+                        receipt_no,
+                        vc["id"],
+                        employer,
+                        request_no,
+                        vc["cert_no"],
+                        vc["issued_date"],
+                        ts,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # 兜底：极端情况下另一事务已先入账（UNIQUE(code_id)）。
+                # BEGIN IMMEDIATE 串行化下不会走到这里；走到则按既有回执处理。
+                receipt = _receipt_row_for_code(conn, vc["id"])
+                if receipt is not None and receipt["request_no"] == request_no:
+                    result = "existing"
+                    message = "该请求已出具回执，返回原回执（回执号不变）"
+                    body = serialize.receipt_body_view(receipt)
+                    return {"result": result, "receipt": body, "message": message}
+                raise ConflictError(
+                    "REQUEST_NO_MISMATCH",
+                    f"核验码 {code} 已出具过回执，但请求号不符；"
+                    f"请按原请求号重报取回原回执，或联系教务另开新码",
+                    [{"code": "REQUEST_NO_MISMATCH", "verification_code": code}],
+                )
+
+            _add_ledger(
+                conn,
+                "verification_receipt_issued",
+                paper_no=vc["paper_no"],
+                student_no=vc["student_no"],
+                payload={
+                    "code": code,
+                    "receipt_no": receipt_no,
+                    "employer_code": employer,
+                    "request_no": request_no,
+                    "cert_no": vc["cert_no"],
+                    "issued_date": vc["issued_date"],
+                },
+            )
+            receipt = _receipt_row_for_code(conn, vc["id"])
+            result = "issued"
+            message = "核验通过，回执已出具（每码仅此一份；请妥善保存回执号）"
+
+    return {
+        "result": result,
+        "receipt": serialize.receipt_body_view(receipt),
+        "message": message,
+    }
+
+
+def list_verification_receipts(
+    employer_code: str | None = None,
+    code: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """教务侧回执台账（审计用）；单位取回执请走 POST /verification-receipts。"""
+    where: list[str] = []
+    params: list[Any] = []
+    if employer_code:
+        where.append("vr.employer_code = ?")
+        params.append(norm_employer_code(employer_code))
+    if code:
+        where.append("vc.code = ?")
+        params.append(norm_verification_code(code))
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    conn = db.connect()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM verification_receipts vr "
+            f"JOIN verification_codes vc ON vc.id = vr.code_id {where_sql}",
+            params,
+        ).fetchone()["n"]
+        rows = conn.execute(
+            f"""
+            SELECT vr.*, vc.code AS vc_code
+            FROM verification_receipts vr
+            JOIN verification_codes vc ON vc.id = vr.code_id
+            {where_sql}
+            ORDER BY vr.created_at DESC, vr.rowid DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": [serialize.receipt_admin_view(r) for r in rows],
+        }
+    finally:
+        conn.close()
+
+
 def stats() -> dict[str, Any]:
     conn = db.connect()
     try:
@@ -833,6 +1334,17 @@ def stats() -> dict[str, Any]:
             ),
             "late_reports_after_void": scalar(
                 "SELECT COUNT(*) FROM certificates WHERE late_after_void=1"
+            ),
+            "employers_total": scalar("SELECT COUNT(*) FROM employers"),
+            "verification_codes_total": scalar("SELECT COUNT(*) FROM verification_codes"),
+            "verification_codes_active": scalar(
+                "SELECT COUNT(*) FROM verification_codes WHERE status='active'"
+            ),
+            "verification_codes_revoked": scalar(
+                "SELECT COUNT(*) FROM verification_codes WHERE status='revoked'"
+            ),
+            "verification_receipts_total": scalar(
+                "SELECT COUNT(*) FROM verification_receipts"
             ),
             "ledger_events": scalar("SELECT COUNT(*) FROM ledger_events"),
         }

@@ -110,3 +110,81 @@ class BatchPrintReportRequest(BaseModel):
 
 class WindowCloseRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=200, description="停办原因")
+
+
+# ---------------------------------------------------------------------------
+# 用人单位 / 核验码 / 核验回执
+# ---------------------------------------------------------------------------
+
+class EmployerCreate(BaseModel):
+    code: str = Field(
+        min_length=1,
+        max_length=32,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="单位编号，全局唯一，如 E003（去首尾空格并统一大写）",
+        examples=["E003"],
+    )
+    name: str = Field(min_length=1, max_length=64, description="单位名称", examples=["某科技有限公司"])
+
+    @field_validator("code", "name")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.strip()
+
+
+class VerificationCodeCreate(BaseModel):
+    paper_no: str = Field(
+        min_length=1,
+        max_length=64,
+        description="已签发证书的预印纸号（证书须为“有效/已签发”状态）",
+        examples=["P-2026-0001"],
+    )
+    employer_code: str = Field(
+        min_length=1,
+        max_length=32,
+        description="指定用人单位编号（须已在名册中）",
+        examples=["E001"],
+    )
+    consent_note: str = Field(
+        min_length=1,
+        max_length=200,
+        description="学员同意凭据（教务须先取得学员同意，如“学员张三 2026-12-05 书面同意”）",
+        examples=["学员张三 2026-12-05 书面同意向该单位核验"],
+    )
+
+    @field_validator("paper_no", "employer_code", "consent_note")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.strip()
+
+
+class VerificationCodeRevokeRequest(BaseModel):
+    reason: Optional[str] = Field(
+        default=None, max_length=200, description="撤回原因，如“学员撤回授权”"
+    )
+
+
+class VerificationReceiptSubmit(BaseModel):
+    code: str = Field(
+        min_length=1,
+        max_length=64,
+        description="核验码（教务开出后交给单位）",
+        examples=["VC-20261205-9F3A7C2E"],
+    )
+    employer_code: str = Field(
+        min_length=1,
+        max_length=32,
+        description="单位编号（须与开码时指定的单位一致）",
+        examples=["E001"],
+    )
+    request_no: str = Field(
+        min_length=1,
+        max_length=64,
+        description="单位自编请求号（原样保存、区分大小写；同一码重报须用原请求号才能取回原回执）",
+        examples=["REQ-20261205-001"],
+    )
+
+    @field_validator("code", "employer_code", "request_no")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.strip()

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Body, FastAPI, Query, Request
+from fastapi import Body, FastAPI, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -21,7 +21,11 @@ from .schemas import (
     BatchCreate,
     BatchPrintReportRequest,
     CancelRequest,
+    EmployerCreate,
     PrintReportRequest,
+    VerificationCodeCreate,
+    VerificationCodeRevokeRequest,
+    VerificationReceiptSubmit,
     WindowCloseRequest,
     WindowCreate,
 )
@@ -45,6 +49,18 @@ API_DESCRIPTION = """
 6. **纸号直查**：`GET /papers/{paper_no}` 走唯一索引单行查询，不依赖批次名单，
    撤批期间与进程重启后均可查（SQLite 持久化）。
 
+## 结业核验（用人单位入职材料）
+
+教务**经学员同意**后，凭**已签发**的纸号为**指定单位**开**核验码**（可撤回）；
+单位提交 **核验码 + 单位编号 + 自编请求号** 换取**核验回执**：
+
+1. 回执正文只列 **回执号、单位编号、证书编号、签发日** 四项。
+2. **每码最多出具一份回执**（数据库 `UNIQUE(code_id)` 硬约束 + 立即事务，并发也一样）。
+3. **撤回先入账**：撤回一旦提交，该码未出具过的，此后一律不再出具。
+4. **已入账回执不受撤回影响**：单位按 **原码 + 原单位编号 + 原请求号** 重报，
+   即使随后已撤回，仍返回 **原回执、原回执号**（原单补领，无需再开码）。
+5. **换单位或换请求号都取不到** 已出具的回执；需要新回执时请教务 **另开新码再办**。
+
 ## 推荐演示顺序
 
 `GET /windows` → `POST /batches`（W01 成批登记）→
@@ -52,7 +68,11 @@ API_DESCRIPTION = """
 `POST /batches/{id}/cancel`（撤批）→
 `POST /papers/{old_paper}/print-report`（迟报只记实物）→
 `POST /batches`（W02 用新纸号为作废学员逐人办理）→
-`GET /papers/{paper_no}`（核对状态）。
+`GET /papers/{paper_no}`（核对状态）→
+`POST /verification-codes`（教务开核验码）→
+`POST /verification-receipts`（单位核验领回执）→
+`POST /verification-codes/{code}/revoke`（教务撤回）→
+原单重报 `POST /verification-receipts`（仍取回原回执）。
 """
 
 
@@ -130,6 +150,10 @@ code{background:#eef2ff;padding:2px 6px;border-radius:4px;font-size:13px}
 <li><code>POST /papers/{old_paper}/print-report</code> 旧纸迟报：只记实物结果，证书仍作废</li>
 <li><code>POST /batches</code> 接替窗口用新纸号为作废学员逐人办理</li>
 <li><code>GET /papers/{paper_no}</code> 凭纸号核对报印情况与证书状态（重启后仍可查）</li>
+<li><code>POST /verification-codes</code> 教务经学员同意后，凭已签发纸号为指定单位开核验码</li>
+<li><code>POST /verification-receipts</code> 单位提交 核验码+单位编号+自编请求号 → 出具回执（仅回执号/单位编号/证书编号/签发日）</li>
+<li><code>POST /verification-codes/{code}/revoke</code> 教务撤回核验码：此后不再出具新回执</li>
+<li>单位按原码+原单位编号+原请求号重报 → 即使已撤回仍取回原回执、原回执号</li>
 </ol></div>
 </div></body></html>"""
 
@@ -277,3 +301,96 @@ def ledger(
     limit: int = Query(default=100, ge=1, le=500),
 ) -> dict:
     return services.list_ledger(batch_id, paper_no, event_type, limit)
+
+
+# ---------------------------------------------------------------------------
+# 用人单位名册（教务维护）
+# ---------------------------------------------------------------------------
+
+@app.get("/employers", tags=["用人单位"], summary="用人单位名册（含开码/回执计数）")
+def list_employers() -> list[dict]:
+    return services.list_employers()
+
+
+@app.post("/employers", tags=["用人单位"], status_code=201, summary="登记用人单位（单位编号全局唯一）")
+def create_employer(payload: EmployerCreate) -> dict:
+    return services.create_employer(payload)
+
+
+# ---------------------------------------------------------------------------
+# 核验码（教务开码 / 撤回）
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/verification-codes",
+    tags=["核验码（教务）"],
+    status_code=201,
+    summary="开核验码：经学员同意后，凭已签发纸号为指定单位开出",
+)
+def create_verification_code(payload: VerificationCodeCreate) -> dict:
+    return services.issue_verification_code(payload)
+
+
+@app.get(
+    "/verification-codes",
+    tags=["核验码（教务）"],
+    summary="核验码列表（可按单位/状态/纸号过滤）",
+)
+def list_verification_codes(
+    employer_code: str | None = Query(default=None, description="按单位编号过滤"),
+    status: str | None = Query(default=None, description="active / revoked"),
+    paper_no: str | None = Query(default=None, description="按纸号过滤"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    return services.list_verification_codes(employer_code, status, paper_no, limit, offset)
+
+
+@app.get(
+    "/verification-codes/{code}",
+    tags=["核验码（教务）"],
+    summary="核验码详情（含指定单位、快照证书信息与回执出具情况）",
+)
+def get_verification_code(code: str) -> dict:
+    return services.get_verification_code(code)
+
+
+@app.post(
+    "/verification-codes/{code}/revoke",
+    tags=["核验码（教务）"],
+    summary="撤回核验码：撤回先入账，此后不再出具新回执（已出具的仍可按原单取回）",
+)
+def revoke_verification_code(
+    code: str, payload: VerificationCodeRevokeRequest | None = Body(default=None)
+) -> dict:
+    return services.revoke_verification_code(code, payload.reason if payload else None)
+
+
+# ---------------------------------------------------------------------------
+# 核验回执（单位提交核验 / 原单补领）
+# ---------------------------------------------------------------------------
+
+@app.post(
+    "/verification-receipts",
+    tags=["核验回执（单位）"],
+    summary="单位核验：提交 核验码+单位编号+自编请求号 → 出具回执；原单重报取回原回执",
+)
+def submit_verification(payload: VerificationReceiptSubmit, response: Response) -> dict:
+    result = services.submit_verification(payload)
+    if result["result"] == "issued":
+        response.status_code = 201
+    return result
+
+
+@app.get(
+    "/verification-receipts",
+    tags=["核验码（教务）"],
+    summary="回执台账（教务审计用；单位取回执请用 POST）",
+)
+def list_verification_receipts(
+    employer_code: str | None = Query(default=None, description="按单位编号过滤"),
+    code: str | None = Query(default=None, description="按核验码过滤"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    return services.list_verification_receipts(employer_code, code, limit, offset)

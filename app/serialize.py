@@ -157,3 +157,72 @@ def ledger_event_view(row: sqlite3.Row) -> dict[str, Any]:
         "payload": payload,
         "created_at": row["created_at"],
     }
+
+
+# ---------------------------------------------------------------------------
+# 用人单位 / 核验码 / 核验回执
+# ---------------------------------------------------------------------------
+
+def employer_view(row: sqlite3.Row, counts: dict[str, int] | None = None) -> dict[str, Any]:
+    data = {
+        "code": row["code"],
+        "name": row["name"],
+        "status": row["status"],
+        "status_label": config.EMPLOYER_STATUS_LABELS.get(row["status"], row["status"]),
+        "created_at": row["created_at"],
+    }
+    if counts is not None:
+        data.update(counts)
+    return data
+
+
+def receipt_body_view(row: sqlite3.Row) -> dict[str, Any]:
+    """回执正文：只列回执号、单位编号、证书编号和签发日（单位拿到的回包内容）。"""
+    return {
+        "receipt_no": row["receipt_no"],
+        "employer_code": row["employer_code"],
+        "certificate_no": row["cert_no"],
+        "issued_date": row["issued_date"],
+    }
+
+
+def receipt_admin_view(row: sqlite3.Row) -> dict[str, Any]:
+    """教务侧回执视图：正文四要素 + 核验码/请求号/入账时间（用于审计核对）。"""
+    return {
+        **receipt_body_view(row),
+        "verification_code": row["vc_code"] if "vc_code" in row.keys() else None,
+        "request_no": row["request_no"],
+        "created_at": row["created_at"],
+    }
+
+
+def verification_code_view(
+    row: sqlite3.Row, receipt: sqlite3.Row | None = None
+) -> dict[str, Any]:
+    """核验码视图（教务侧）：含指定单位、快照证书信息与回执出具情况。"""
+    return {
+        "code": row["code"],
+        "status": row["status"],
+        "status_label": config.VERIFICATION_CODE_STATUS_LABELS.get(
+            row["status"], row["status"]
+        ),
+        "paper_no": row["paper_no"],
+        "certificate_no": row["cert_no"],
+        "issued_date": row["issued_date"],
+        "employer_code": row["employer_code"],
+        "employer_name": row["employer_name"] if "employer_name" in row.keys() else None,
+        "student_no": row["student_no"],
+        "consent_note": row["consent_note"],
+        "created_at": row["created_at"],
+        "revoked_at": row["revoked_at"],
+        "revoke_reason": row["revoke_reason"],
+        "receipt": (
+            {
+                "receipt_no": receipt["receipt_no"],
+                "request_no": receipt["request_no"],
+                "created_at": receipt["created_at"],
+            }
+            if receipt is not None
+            else None
+        ),
+    }

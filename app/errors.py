@@ -30,3 +30,8 @@ class NotFoundError(ApiError):
 class ConflictError(ApiError):
     def __init__(self, code: str, message: str, details: list[dict[str, Any]] | None = None) -> None:
         super().__init__(409, code, message, details)
+
+
+class ForbiddenError(ApiError):
+    def __init__(self, code: str, message: str, details: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(403, code, message, details)

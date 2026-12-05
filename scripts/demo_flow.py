@@ -151,6 +151,7 @@ def main() -> int:
     check("证书状态 issued 且生成证书编号",
           issued["certificate"]["status"] == "issued"
           and bool(issued["certificate"]["certificate_no"]))
+    P1_CERT_NO = issued["certificate"]["certificate_no"]
     _, p1_view = call("GET", f"/papers/{P1}", expect=200)
     check("纸号查询：已报印成", p1_view["print"]["reported"] is True)
     check("纸号查询：证书有效", p1_view["certificate"]["status"] == "issued")
@@ -266,6 +267,100 @@ def main() -> int:
     check("统计中含已签发与作废计数",
           stats["certificates_issued"] >= 4 and stats["certificates_void"] >= 2
           and stats["late_reports_after_void"] >= 2)
+
+    # 13. 结业核验：教务开码 → 单位领回执 → 撤回 → 原单补领 → 开新码再办
+    section("13. 结业核验：用人单位入职材料要的「核验回执」全流程")
+    EMP = f"E{RUN}"          # 本次运行专用单位编号
+    REQ1 = f"REQ-{RUN}-1"    # 单位自编请求号
+    _, emp = call("POST", "/employers", {"code": EMP, "name": f"演示用人单位-{RUN}"}, expect=201)
+    check("用人单位登记成功（单位编号唯一）", emp["code"] == EMP)
+
+    _, vc1 = call("POST", "/verification-codes", {
+        "paper_no": P1, "employer_code": EMP,
+        "consent_note": f"学员张三 {RUN} 书面同意向该单位核验",
+    }, expect=201)
+    CODE1 = vc1["code"]
+    check("教务凭已签发纸号为指定单位开出核验码",
+          vc1["status"] == "active" and vc1["employer_code"] == EMP)
+    check("开码即快照证书编号与签发日",
+          vc1["certificate_no"] == P1_CERT_NO and bool(vc1["issued_date"]))
+
+    _, r1 = call("POST", "/verification-receipts", {
+        "code": CODE1, "employer_code": EMP, "request_no": REQ1,
+    }, expect=201)
+    check("首次核验 result=issued", r1["result"] == "issued")
+    check("回执正文仅 回执号/单位编号/证书编号/签发日 四项",
+          set(r1["receipt"].keys())
+          == {"receipt_no", "employer_code", "certificate_no", "issued_date"},
+          str(sorted(r1["receipt"].keys())))
+    check("回执单位编号与证书编号正确",
+          r1["receipt"]["employer_code"] == EMP
+          and r1["receipt"]["certificate_no"] == P1_CERT_NO)
+    RCP1 = r1["receipt"]["receipt_no"]
+
+    _, r1b = call("POST", "/verification-receipts", {
+        "code": CODE1, "employer_code": EMP, "request_no": REQ1,
+    }, expect=200)
+    check("撤回前原单重报：返回原回执、原回执号",
+          r1b["result"] == "existing" and r1b["receipt"]["receipt_no"] == RCP1)
+
+    _, bad_req = call("POST", "/verification-receipts", {
+        "code": CODE1, "employer_code": EMP, "request_no": REQ1 + "-X",
+    }, expect=409)
+    check("换请求号取不到已出具的回执（REQUEST_NO_MISMATCH）",
+          bad_req["error"]["code"] == "REQUEST_NO_MISMATCH")
+    _, bad_emp = call("POST", "/verification-receipts", {
+        "code": CODE1, "employer_code": "E002", "request_no": REQ1,
+    }, expect=403)
+    check("换单位取不到已出具的回执（EMPLOYER_MISMATCH）",
+          bad_emp["error"]["code"] == "EMPLOYER_MISMATCH")
+
+    _, rv1 = call("POST", f"/verification-codes/{CODE1}/revoke",
+                  {"reason": "学员撤回授权（演示）"}, expect=200)
+    check("撤回成功，且提示该码已出具过回执",
+          rv1["status"] == "revoked"
+          and rv1["revoke_result"]["receipt_already_issued"] is True)
+
+    _, r1c = call("POST", "/verification-receipts", {
+        "code": CODE1, "employer_code": EMP, "request_no": REQ1,
+    }, expect=200)
+    check("撤回后原单重报：仍取回原回执、原回执号（原单补领，无需再开码）",
+          r1c["result"] == "existing" and r1c["receipt"]["receipt_no"] == RCP1)
+
+    # 先撤回再核验：另一张已签发证书（李四新证 N2）开码后立即撤回
+    _, vc2 = call("POST", "/verification-codes", {
+        "paper_no": N2, "employer_code": EMP,
+        "consent_note": f"学员李四 {RUN} 书面同意",
+    }, expect=201)
+    CODE2 = vc2["code"]
+    call("POST", f"/verification-codes/{CODE2}/revoke",
+         {"reason": "演示：先撤回再核验"}, expect=200)
+    _, r_rev = call("POST", "/verification-receipts", {
+        "code": CODE2, "employer_code": EMP, "request_no": f"REQ-{RUN}-2",
+    }, expect=409)
+    check("先撤回再核验：一律不再出具（CODE_REVOKED）",
+          r_rev["error"]["code"] == "CODE_REVOKED")
+
+    # 开新码再办：同一纸号 P1 补开新码 → 单位用新码核验 → 新回执
+    _, vc3 = call("POST", "/verification-codes", {
+        "paper_no": P1, "employer_code": EMP,
+        "consent_note": f"学员张三 {RUN} 再次书面同意（补开新码）",
+    }, expect=201)
+    _, r3 = call("POST", "/verification-receipts", {
+        "code": vc3["code"], "employer_code": EMP, "request_no": f"REQ-{RUN}-3",
+    }, expect=201)
+    check("开新码再办：出具新回执（新回执号，不同于被撤回码的回执）",
+          r3["result"] == "issued" and r3["receipt"]["receipt_no"] != RCP1)
+
+    _, admin = call("GET", f"/verification-receipts?employer_code={EMP}", expect=200)
+    check("教务台账：该单位共 2 份回执（撤回码的 1 份 + 新码的 1 份）",
+          admin["total"] == 2, str(admin["total"]))
+
+    _, vc_events = call("GET", f"/ledger?paper_no={P1}&limit=100", expect=200)
+    vc_types = [e["event_type"] for e in vc_events["events"]]
+    check("流水含 开码/出回执/撤回 事件",
+          {"verification_code_issued", "verification_receipt_issued",
+           "verification_code_revoked"} <= set(vc_types), str(vc_types))
 
     section("演示完成 ✅")
     print(f"全部 {passed} 项断言通过。运行标识 RUN={RUN}")
